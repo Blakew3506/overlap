@@ -5,5 +5,5 @@
 // Both are safe to publish, because supabase/schema.sql controls who can do what.
 // Never paste a "secret" or "service_role" key here.
 
-export const SUPABASE_URL = ''; // looks like https://abcdefghijkl.supabase.co
-export const SUPABASE_KEY = ''; // the "publishable" key (or the older "anon" key)
+export const SUPABASE_URL = 'https://dqibpgshayydbbciseca.supabase.co'; // looks like https://abcdefghijkl.supabase.co
+export const SUPABASE_KEY = 'sb_publishable_m0i4z8JVq3LApWe8m-74qA_4KXTr_Bt'; // the "publishable" key (or the older "anon" key)
