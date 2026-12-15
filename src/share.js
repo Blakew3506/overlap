@@ -40,10 +40,10 @@ const toBase64 = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(
 const fromBase64 = (code) => new TextDecoder().decode(
   Uint8Array.from(atob(code.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
 
-export function makeShareCode(person, now) {
+export function makeShareCode(person, now, days = SHARE_DAYS) {
   const day = new Date(now);
   const from = new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
-  let to = from + SHARE_DAYS * 24 * 60 * MINUTE;
+  let to = from + days * 24 * 60 * MINUTE;
   const line = timeline(person, from, to);
   if (!line) throw new Error('Add your calendar or paint your week first.');
   to = Math.min(to, line.covers[1]);

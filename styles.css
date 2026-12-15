@@ -28,14 +28,14 @@ p { margin: 0; max-width: 62ch; }
 ul { list-style: none; margin: 0; padding: 0; }
 
 button, input, select, textarea { font: inherit; color: inherit; }
-button, select, input:not([type=checkbox]), textarea {
+button, select, input:not([type=checkbox]):not([type=radio]), textarea {
   background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; min-height: 36px;
 }
 button { cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--muted); }
 button:disabled { opacity: 0.35; cursor: default; }
 :focus-visible { outline: 3px solid var(--study); outline-offset: 2px; }
-textarea, input:not([type=checkbox]):not([type=file]) { width: 100%; }
+textarea, input:not([type=checkbox]):not([type=radio]):not([type=file]) { width: 100%; }
 textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
 a { color: inherit; }
 .primary { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 600; }
@@ -61,6 +61,7 @@ a { color: inherit; }
 .stack .avatar + .avatar { margin-left: -6px; }
 .me-link { flex: none; display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .me-link[aria-current] { border-color: var(--ink); }
+.tick { color: var(--free); }
 .avatar { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: none; border-radius: 50%; background: hsl(var(--hue) 45% 34%); color: #fff; font-size: 10px; font-weight: 700; border: 2px solid var(--card); }
 
 /* main column */
@@ -68,6 +69,14 @@ main { border-left: 1px solid var(--line); min-height: 100vh; padding-block: 24p
 .sample { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; border: 1px dashed var(--muted); border-radius: 8px; padding: 6px 6px 6px 12px; font-size: 13px; }
 .top { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 .top p { color: var(--muted); }
+.title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.title h1 { margin-right: 4px; overflow-wrap: anywhere; min-width: 0; }
+.title button, .removed button { min-height: 30px; padding: 2px 10px; font-size: 13px; }
+.rename { align-self: stretch; }
+.rename input { font: 600 1.2rem var(--display); }
+.tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; line-height: 1.5; }
+.removed { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--muted); }
+.removed li { display: flex; align-items: center; gap: 6px; }
 .members { display: flex; flex-wrap: wrap; gap: 6px; }
 .members li { display: flex; }
 .member { display: flex; align-items: center; gap: 6px; border-radius: 999px; padding: 2px 12px 2px 4px; }
@@ -140,6 +149,10 @@ details dd { margin-bottom: 6px; }
 summary { cursor: pointer; }
 
 /* my calendar */
+.card.complete { border-color: var(--free); }
+.card h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.status { font: 700 13px var(--body); color: var(--free); }
+.google-button { min-height: 44px; color-scheme: light; }
 .file { display: flex; flex-direction: column; gap: 6px; font-weight: 600; }
 .file input { max-width: 100%; font-weight: 400; }
 .feeds li { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-top: 1px solid var(--line); padding: 8px 0; }
@@ -160,6 +173,7 @@ fieldset .check { align-items: center; }
 fieldset .check input { margin-top: 0; }
 .error { color: var(--danger); }
 .error:empty { display: none; }
+form:has(input[name=kind][value=shared]:checked) .private-only { display: none; }
 .message { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); width: min(520px, calc(100vw - 32px)); display: flex; gap: 8px; align-items: center; background: var(--ink); color: var(--paper); border-radius: 10px; padding: 8px 8px 8px 14px; z-index: 20; }
 .message span { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
 .message button { background: transparent; border-color: color-mix(in srgb, var(--paper) 40%, transparent); }

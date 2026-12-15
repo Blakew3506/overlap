@@ -5,6 +5,8 @@ import { parseICS } from './ics.js';
 import { makeShareCode, readShareCode } from './share.js';
 import { syncGoogle } from './google.js';
 import { GOOGLE_CLIENT_ID } from './config.js';
+import { cloudConfigured, signInButton } from './cloud.js';
+import { createSession } from './session.js';
 import { load, save, newId, emptyPerson, emptyState } from './store.js';
 import { demoState } from './demo.js';
 
@@ -12,9 +14,14 @@ import { demoState } from './demo.js';
 const PREVIEW = typeof __PREVIEW__ !== 'undefined' && __PREVIEW__;
 const DAY = 24 * 60 * MINUTE;
 const IMPORT_DAYS = 56;
+const SHARED = !PREVIEW && cloudConfigured; // shared groups are on
+const INVITE_KEY = 'overlap.invite';
 
 let state = load() || demoState();
-const ui = { view: 'group', mode: 'study', week: 0, cell: null, personId: null, brush: 'busy', code: '', message: null, confirmErase: false };
+const ui = {
+  view: 'group', mode: 'study', week: 0, cell: null, personId: null, brush: 'busy', code: '', message: null,
+  confirmErase: false, renaming: null, draft: '', invite: null, stale: false,
+};
 
 /* ---------- small helpers ---------- */
 
@@ -34,9 +41,23 @@ function h(tag, props, ...kids) {
 }
 
 const me = () => state.people[state.meId];
-const nameOf = (id) => (id === state.meId ? 'You' : state.people[id]?.name || 'Someone');
 const today = () => addDays(new Date(), 0);
-const activeGroup = () => state.groups.find((g) => g.id === state.activeGroupId) || state.groups[0] || null;
+
+// Shared groups come from the database (session); local ones are saved in this browser (state).
+const cloud = SHARED ? createSession({
+  state: () => state,
+  hasData: (person) => hasData(person),
+  changed: () => { save(state); renderWhenIdle(); },
+  gone: (name) => { state.activeGroupId = null; ui.message = { text: `You’re no longer in ${name}.` }; },
+  signedIn: () => offerJoin(),
+  failed: (text) => say(text),
+}) : null;
+const session = cloud?.session || { user: null, status: 'off', groups: [], people: {}, mine: null };
+
+const allGroups = () => [...session.groups, ...state.groups];
+const personOf = (id) => session.people[id] || state.people[id];
+const nameOf = (id) => (id === state.meId ? 'You' : personOf(id)?.name || 'Someone');
+const activeGroup = () => allGroups().find((g) => g.id === state.activeGroupId) || allGroups()[0] || null;
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
@@ -63,6 +84,22 @@ function avatar(person) {
 function commit() {
   if (!save(state)) ui.message = { text: 'This browser is not saving data. Changes will be lost when you close the page.', stay: true };
   render();
+  cloud?.publishSoon();
+}
+
+/** Redraw for news from the server, but never while someone is typing or painting. */
+function renderWhenIdle() {
+  ui.stale = painting !== null || Boolean(document.activeElement?.matches('input:not([type=checkbox]):not([type=file]), textarea, select'));
+  if (!ui.stale) render();
+}
+setInterval(() => { if (ui.stale) renderWhenIdle(); }, 1000);
+
+async function attempt(task) {
+  try {
+    await task();
+  } catch (error) {
+    say(error.message);
+  }
 }
 
 function say(text, undo) {
@@ -89,9 +126,18 @@ function hasData(person) {
   return Object.keys(person.feeds).length > 0 || person.weekly.busy.length + person.weekly.study.length > 0;
 }
 
+/** In a shared group, "you" means your real calendar: never the example one. */
+function memberIn(group, id) {
+  if (!group.shared || id !== state.meId) return personOf(id);
+  if (!me().sample && hasData(me())) return me();
+  return session.mine || emptyPerson(id, 'You');
+}
+
 function membersWithTimelines(group, from, to) {
-  return group.memberIds.filter((id) => state.people[id]).map((id) => (
-    { id, person: state.people[id], line: timeline(state.people[id], from, to) }));
+  return group.memberIds.filter((id) => personOf(id)).map((id) => {
+    const person = memberIn(group, id);
+    return { id, person, line: timeline(person, from, to) };
+  });
 }
 
 function suggestionsFor(group, firstDay) {
@@ -117,18 +163,18 @@ function rail() {
   return h('aside', { class: 'rail' },
     brand(),
     h('nav', { 'aria-label': 'Your groups', class: 'groups' },
-      state.groups.map((group) => {
+      allGroups().map((group) => {
         const next = suggestionsFor(group, today()).open.slice().sort((a, b) => a.start - b.start)[0];
         const size = group.memberIds.length;
         return h('button', {
           id: `group-${group.id}`,
           class: 'group-item',
           'aria-current': ui.view === 'group' && current?.id === group.id ? 'page' : false,
-          onclick: () => { state.activeGroupId = group.id; Object.assign(ui, { view: 'group', cell: null }); commit(); },
+          onclick: () => openGroup(group.id),
         },
         h('span', { class: 'group-name' }, group.name),
-        h('span', { class: 'stack' }, group.memberIds.slice(0, 5).map((id) => state.people[id] && avatar(state.people[id]))),
-        h('span', { class: 'preview' }, size < 2 ? 'Add people to compare'
+        h('span', { class: 'stack' }, group.memberIds.slice(0, 5).map((id) => personOf(id) && avatar(personOf(id)))),
+        h('span', { class: 'preview' }, group.shared && 'Shared · ', size < 2 ? (group.shared ? 'Invite friends to compare' : 'Add people to compare')
           : next ? `${weekday.format(next.start)} ${timeFormat.format(next.start)} · ${next.ids.length === size ? 'everyone' : `${next.ids.length} of ${size}`}`
             : 'No shared time this week'));
       })),
@@ -136,7 +182,15 @@ function rail() {
     h('button', {
       id: 'my-calendar', class: 'me-link', 'aria-current': ui.view === 'me' ? 'page' : false,
       onclick: () => { Object.assign(ui, { view: 'me', code: '', confirmErase: false }); render(); window.scrollTo(0, 0); },
-    }, avatar(me()), h('span', {}, 'My calendar')));
+    }, avatar(me()), h('span', {}, 'My calendar'),
+    me().feeds.google && h('span', { class: 'tick', title: 'Google Calendar connected' }, '✓')));
+}
+
+function openGroup(id) {
+  state.activeGroupId = id;
+  Object.assign(ui, { view: 'group', cell: null, renaming: null });
+  commit();
+  window.scrollTo(0, 0);
 }
 
 /* ---------- one group ---------- */
@@ -277,23 +331,20 @@ function groupView(group) {
 
   return [
     h('header', { class: 'top' },
-      h('h1', {}, group.name),
-      h('ul', { class: 'members' },
-        group.memberIds.filter((id) => state.people[id]).map((id) => h('li', {},
-          h('button', {
-            id: `member-${id}`, class: 'member', title: `See ${nameOf(id)}`,
-            onclick: () => { Object.assign(ui, id === state.meId ? { view: 'me', code: '' } : { view: 'person', personId: id }); render(); window.scrollTo(0, 0); },
-          }, avatar(state.people[id]), nameOf(id)),
-          id !== state.meId && h('button', {
-            id: `remove-${id}`, class: 'x', 'aria-label': `Remove ${nameOf(id)} from ${group.name}`,
-            onclick: () => undoable(`Removed ${nameOf(id)} from ${group.name}.`, () => { group.memberIds = group.memberIds.filter((m) => m !== id); ui.cell = null; }),
-          }, '×'))),
-        h('li', {}, h('button', { id: 'add-people', class: 'add', onclick: () => addPeopleDialog(group) }, '+ Add people')))),
+      groupTitle(group),
+      group.shared && h('p', {}, group.isAdmin
+        ? 'Shared group. You created it, so you can rename it, delete it and remove people.'
+        : `Shared group run by ${nameOf(group.adminId)}.`),
+      memberChips(group),
+      removedList(group)),
+    group.shared && members.some((m) => m.id === state.meId && !m.line) && h('div', { class: 'notice row' },
+      h('span', {}, 'Friends can’t see your times yet.'),
+      h('button', { id: 'add-my-calendar', onclick: () => { ui.view = 'me'; render(); window.scrollTo(0, 0); } }, 'Add my calendar')),
     controls(),
     missing.length > 0 && h('p', { class: 'notice' }, `No calendar yet for ${list(missing.map((m) => nameOf(m.id)))}, so they aren’t counted as free.`),
-    stale.length > 0 && h('p', { class: 'notice' }, `${list(stale.map((m) => nameOf(m.id)))}: calendar data ends before this week does. Ask for a new code or import again.`),
+    stale.length > 0 && h('p', { class: 'notice' }, `${list(stale.map((m) => nameOf(m.id)))}: calendar data ends before this week does. ${group.shared ? 'It updates when they next open Overlap.' : 'Ask for a new code or import again.'}`),
     group.memberIds.length < 2
-      ? h('p', { class: 'empty' }, 'Add at least one person to see when your times line up.')
+      ? h('p', { class: 'empty' }, group.shared ? 'Invite at least one friend to see when your times line up.' : 'Add at least one person to see when your times line up.')
       : [
         ui.mode === 'study' && already.length > 0 && h('section', {},
           h('h2', {}, 'Studying at the same time'),
@@ -312,15 +363,113 @@ function groupView(group) {
         h('li', {}, h('i', { class: 'all' }), 'Everyone available'),
         ui.mode === 'study' && h('li', {}, h('i', { class: 'now' }), '2+ already studying')),
       weekGrid(group, members, firstDay)),
-    h('button', {
-      id: 'delete-group', class: 'danger quiet',
-      onclick: () => undoable(`Deleted ${group.name}.`, () => {
-        state.groups = state.groups.filter((g) => g.id !== group.id);
-        state.activeGroupId = state.groups[0]?.id || null;
-        ui.cell = null;
-      }),
-    }, 'Delete group'),
   ];
+}
+
+/* ---------- managing a group ---------- */
+
+function groupTitle(group) {
+  if (ui.renaming === group.id) {
+    const cancel = () => { ui.renaming = null; render(); };
+    return h('form', {
+      class: 'row rename',
+      onsubmit: (e) => { e.preventDefault(); rename(group, ui.draft.trim()); },
+      onkeydown: (e) => { if (e.key === 'Escape') cancel(); },
+    },
+    h('input', { id: 'rename-input', class: 'grow', 'aria-label': 'Group name', maxlength: '40', autocomplete: 'off', value: ui.draft, oninput: (e) => { ui.draft = e.target.value; } }),
+    h('button', { id: 'rename-save', class: 'primary' }, 'Save'),
+    h('button', { id: 'rename-cancel', type: 'button', class: 'quiet', onclick: cancel }, 'Cancel'));
+  }
+  const manage = !group.shared || group.isAdmin;
+  return h('div', { class: 'title' },
+    h('h1', {}, group.name),
+    manage && h('button', {
+      id: 'rename-group', class: 'quiet',
+      onclick: () => {
+        Object.assign(ui, { renaming: group.id, draft: group.name });
+        render();
+        document.getElementById('rename-input').select();
+      },
+    }, 'Rename'),
+    manage && h('button', { id: 'delete-group', class: 'quiet danger', onclick: () => deleteGroup(group) }, 'Delete group'),
+    !manage && h('button', { id: 'leave-group', class: 'quiet danger', onclick: () => leaveGroup(group) }, 'Leave group'));
+}
+
+function rename(group, name) {
+  if (!name) return say('A group needs a name.');
+  ui.renaming = null;
+  if (!group.shared) {
+    group.name = name;
+    return commit();
+  }
+  render();
+  return attempt(() => cloud.run('rename_group', { p_group: group.serverId, p_name: name }));
+}
+
+function deleteGroup(group) {
+  if (!group.shared) {
+    // Local groups can be brought back with Undo, so there is nothing to confirm.
+    return undoable(`Deleted ${group.name}.`, () => {
+      state.groups = state.groups.filter((g) => g.id !== group.id);
+      state.activeGroupId = null;
+      ui.cell = null;
+    });
+  }
+  return confirmDialog(`Delete ${group.name}?`, 'This removes the group for everyone in it. There is no undo.', 'Delete for everyone', async () => {
+    state.activeGroupId = null; // so it is not reported as taken away from you
+    await cloud.run('delete_group', { p_group: group.serverId });
+    ui.message = { text: `Deleted ${group.name}.` };
+  });
+}
+
+function leaveGroup(group) {
+  confirmDialog(`Leave ${group.name}?`, 'The others will stop seeing your times here. You can rejoin with the invite link.', 'Leave group', async () => {
+    state.activeGroupId = null;
+    await cloud.run('leave_group', { p_group: group.serverId });
+    ui.message = { text: `You left ${group.name}.` };
+  });
+}
+
+function removeMember(group, id) {
+  const name = nameOf(id);
+  if (!group.shared) {
+    return undoable(`Removed ${name} from ${group.name}.`, () => { group.memberIds = group.memberIds.filter((m) => m !== id); ui.cell = null; });
+  }
+  return confirmDialog(`Remove ${name}?`, `${name} will lose access to ${group.name} and the invite link will not let them back in unless you allow it.`, 'Remove', async () => {
+    await cloud.run('remove_member', { p_group: group.serverId, p_user: id.slice(2) });
+    ui.cell = null;
+    ui.message = { text: `Removed ${name} from ${group.name}.` };
+  });
+}
+
+function memberChips(group) {
+  const canRemove = !group.shared || group.isAdmin;
+  return h('ul', { class: 'members' },
+    group.memberIds.filter((id) => personOf(id)).map((id) => h('li', {},
+      h('button', {
+        id: `member-${id}`, class: 'member', title: `See ${nameOf(id)}`,
+        onclick: () => { Object.assign(ui, id === state.meId ? { view: 'me', code: '' } : { view: 'person', personId: id }); render(); window.scrollTo(0, 0); },
+      }, avatar(personOf(id)), nameOf(id), group.shared && id === group.adminId && h('span', { class: 'tag' }, 'admin')),
+      canRemove && id !== state.meId && h('button', {
+        id: `remove-${id}`, class: 'x', 'aria-label': `Remove ${nameOf(id)} from ${group.name}`, onclick: () => removeMember(group, id),
+      }, '×'))),
+    h('li', {}, group.shared
+      ? h('button', { id: 'invite-people', class: 'add', onclick: () => inviteDialog(group) }, '+ Invite people')
+      : h('button', { id: 'add-people', class: 'add', onclick: () => addPeopleDialog(group) }, '+ Add people')));
+}
+
+/** The server only sends this list to the group's creator. */
+function removedList(group) {
+  if (!group.shared || !group.removed.length) return false;
+  return h('ul', { class: 'removed', 'aria-label': 'Removed people' }, group.removed.map((person) => h('li', {},
+    h('span', {}, `Removed: ${person.name}`),
+    h('button', {
+      id: `allow-${person.id}`, class: 'quiet',
+      onclick: () => attempt(async () => {
+        await cloud.run('allow_back', { p_group: group.serverId, p_user: person.id });
+        say(`${person.name} can rejoin with the invite link.`);
+      }),
+    }, 'Let back in'))));
 }
 
 /* ---------- painting a weekly schedule ---------- */
@@ -390,7 +539,7 @@ function paintGrid(person) {
 /* ---------- my calendar ---------- */
 
 function feedList(person) {
-  const entries = Object.entries(person.feeds);
+  const entries = Object.entries(person.feeds).filter(([key]) => key !== 'google'); // Google has its own card
   return entries.length > 0 && h('ul', { class: 'feeds' }, entries.map(([key, feed], i) => h('li', {},
     h('div', {}, h('strong', {}, feed.label),
       h('span', {}, `${feed.busy.length} busy, ${feed.study.length} study · through ${shortDate.format(feed.to)}`)),
@@ -423,17 +572,18 @@ async function importFiles(input) {
 }
 
 async function connectGoogle() {
+  const findStudy = document.getElementById('find-study').checked;
   try {
     const feed = await syncGoogle({
       clientId: GOOGLE_CLIENT_ID,
-      findStudy: document.getElementById('find-study').checked,
+      findStudy,
       studyWords: state.settings.studyWords,
       from: addDays(today(), -1).getTime(),
       to: addDays(today(), IMPORT_DAYS).getTime(),
     });
     claimMe();
-    me().feeds.google = feed;
-    ui.message = { text: 'Google Calendar synced.' };
+    me().feeds.google = { ...feed, findStudy, syncedAt: Date.now() };
+    ui.message = { text: 'Google Calendar connected.' };
     commit();
   } catch (error) {
     say(error.message);
@@ -470,12 +620,63 @@ function shareSection() {
     ]);
 }
 
+function googleCard() {
+  const feed = me().feeds.google;
+  const ready = !PREVIEW && GOOGLE_CLIENT_ID;
+  const count = (number, word) => `${number} ${word} ${number === 1 ? 'block' : 'blocks'}`;
+  return h('section', { class: `card${feed ? ' complete' : ''}`, id: 'google-card' },
+    h('h2', {}, 'Google Calendar', feed && h('span', { class: 'status' }, '✓ Connected')),
+    feed && [
+      h('p', {}, 'Done. Your Google Calendar times are in Overlap.'),
+      h('p', { class: 'hint' },
+        feed.syncedAt && `Last synced ${dateFormat.format(feed.syncedAt)}, ${timeFormat.format(feed.syncedAt)}. `,
+        `${count(feed.busy.length, 'busy')} and ${count(feed.study.length, 'study')} through ${shortDate.format(feed.to - 1)}. Sync again after your calendar changes.`),
+      feed.to < Date.now() && h('p', { class: 'notice' }, 'These times have run out. Sync again.'),
+    ],
+    ready ? [
+      h('label', { class: 'check' }, h('input', { id: 'find-study', type: 'checkbox', checked: feed?.findStudy }),
+        'Also find study sessions. This lets Overlap read event names to spot your study words, then drop them.'),
+      h('div', { class: 'row' },
+        h('button', { id: 'google', class: feed ? '' : 'primary', onclick: connectGoogle }, feed ? 'Sync again' : 'Connect Google Calendar'),
+        feed && h('button', {
+          id: 'google-disconnect', class: 'quiet',
+          onclick: () => undoable('Disconnected Google Calendar and removed its times.', () => { delete me().feeds.google; }),
+        }, 'Disconnect')),
+    ] : h('p', { class: 'hint' }, PREVIEW
+      ? 'Sign-in is turned off in this preview. It works in your own hosted copy once you add a Google client ID (see the README).'
+      : 'To turn on sign-in, add your Google client ID to src/config.js (see the README).'));
+}
+
+/** Signing in is only needed for shared groups, so this card only exists when they are on. */
+function sharedCard() {
+  if (!SHARED) return false;
+  const { user } = session;
+  return h('section', { class: `card${user ? ' complete' : ''}`, id: 'shared-card' },
+    h('h2', {}, 'Shared groups', user && h('span', { class: 'status' }, '✓ Signed in')),
+    ui.invite && !user && h('p', { class: 'notice' }, 'You have an invite. Sign in to join the group.'),
+    user ? [
+      h('p', {}, `Done. Signed in as ${user.email}. You can create shared groups and join them with invite links.`),
+      h('label', { class: 'field' }, h('span', {}, 'Name your friends see'),
+        h('input', {
+          id: 'display-name', maxlength: '30', value: me().shareName || cloud.displayName(),
+          onchange: (e) => { me().shareName = e.target.value.trim(); commit(); },
+        })),
+      h('button', { id: 'sign-out', class: 'quiet', onclick: () => attempt(() => cloud.signOut()) }, 'Sign out'),
+    ] : [
+      h('p', {}, 'Sign in to make groups your friends join with a link. Members see your name and when you’re busy or studying, never event names.'),
+      session.status === 'error'
+        ? h('p', { class: 'error' }, 'Shared groups could not load. Refresh the page to try again.')
+        : h('div', { id: 'google-signin', class: 'google-button' }),
+    ]);
+}
+
 function meView() {
-  const googleReady = !PREVIEW && GOOGLE_CLIENT_ID;
   return [
     h('header', { class: 'top' }, h('h1', {}, 'My calendar'),
       h('p', {}, 'Overlap keeps the times you’re busy or studying. It never saves event names.')),
     me().sample && h('p', { class: 'notice' }, 'Your groups are using an example schedule for you. Anything you add below replaces it.'),
+    sharedCard(),
+    googleCard(),
     h('section', { class: 'card' },
       h('h2', {}, 'Import a calendar file'),
       h('p', {}, 'Works with Google Calendar, Apple Calendar and the Canvas calendar feed.'),
@@ -489,15 +690,6 @@ function meView() {
           h('dt', {}, 'iPhone only'), h('dd', {}, 'There’s no export button, so paint your week below.'))),
       feedList(me())),
     h('section', { class: 'card' },
-      h('h2', {}, 'Google Calendar'),
-      googleReady ? [
-        h('label', { class: 'check' }, h('input', { id: 'find-study', type: 'checkbox' }),
-          'Also find study sessions. This lets Overlap read event names to spot your study words, then drop them.'),
-        h('button', { id: 'google', class: 'primary', onclick: connectGoogle }, me().feeds.google ? 'Sync again' : 'Connect Google Calendar'),
-      ] : h('p', { class: 'hint' }, PREVIEW
-        ? 'Sign-in is turned off in this preview. It works in your own hosted copy once you add a Google client ID (see the README).'
-        : 'To turn on sign-in, add your Google client ID to src/config.js (see the README).')),
-    h('section', { class: 'card' },
       h('h2', {}, 'Paint a typical week'),
       h('p', {}, 'Tap or drag to mark times that repeat every week. These add to anything you import.'),
       paintGrid(me())),
@@ -510,14 +702,32 @@ function meView() {
         onchange: (e) => { state.settings.studyWords = e.target.value; commit(); },
       })),
     ui.confirmErase
-      ? h('div', { class: 'row' }, h('span', {}, 'Erase every group, person and calendar in this browser?'),
-        h('button', { id: 'erase-yes', class: 'danger', onclick: () => { state = emptyState(); Object.assign(ui, { view: 'group', code: '', confirmErase: false, message: null }); commit(); } }, 'Erase everything'),
+      ? h('div', { class: 'row' }, h('span', {}, `Erase every group, person and calendar in this browser?${session.user ? ' You will be signed out. Shared groups stay online.' : ''}`),
+        h('button', {
+          id: 'erase-yes', class: 'danger',
+          onclick: () => attempt(async () => {
+            if (session.user) await cloud.signOut();
+            state = emptyState();
+            Object.assign(ui, { view: 'group', code: '', confirmErase: false, message: null });
+            commit();
+          }),
+        }, 'Erase everything'),
         h('button', { id: 'erase-no', class: 'quiet', onclick: () => { ui.confirmErase = false; render(); } }, 'Keep it'))
       : h('button', { id: 'erase', class: 'danger quiet', onclick: () => { ui.confirmErase = true; render(); } }, 'Erase all data'),
   ];
 }
 
 function personView(person) {
+  if (session.people[person.id]) {
+    const feed = person.feeds.code;
+    return [
+      h('header', { class: 'top' },
+        h('button', { id: 'back', class: 'quiet', onclick: () => { ui.view = 'group'; render(); } }, '‹ Back to group'),
+        h('h1', {}, person.name)),
+      h('section', { class: 'card' },
+        h('p', {}, feed ? `Shared through ${dateFormat.format(feed.to - 1)}. It updates when ${person.name} opens Overlap.` : `${person.name} hasn’t added a calendar yet.`)),
+    ];
+  }
   const fromCode = Boolean(person.feeds.code);
   return [
     h('header', { class: 'top' },
@@ -546,26 +756,81 @@ function personView(person) {
 
 function openDialog(title, body, submitText, onSubmit) {
   const error = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { id: 'dialog-submit', class: 'primary' }, submitText);
   const dialog = h('dialog', { 'aria-label': title },
     h('form', {
-      onsubmit: (e) => {
+      onsubmit: async (e) => {
         e.preventDefault();
+        submit.disabled = true; // no double clicks while the server answers
         try {
-          onSubmit(e.target);
+          await onSubmit(e.target);
           dialog.close();
           commit();
         } catch (failure) {
           error.textContent = failure.message;
+          submit.disabled = false;
         }
       },
     },
     h('h2', {}, title), body, error,
     h('div', { class: 'row end' },
-      h('button', { type: 'button', class: 'quiet', onclick: () => dialog.close() }, 'Cancel'),
-      h('button', { class: 'primary' }, submitText))));
+      h('button', { id: 'dialog-cancel', type: 'button', class: 'quiet', onclick: () => dialog.close() }, 'Cancel'),
+      submit)));
   dialog.addEventListener('close', () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
+}
+
+function confirmDialog(title, text, submitText, action) {
+  openDialog(title, h('p', {}, text), submitText, action);
+}
+
+function inviteDialog(group) {
+  const link = `${location.origin}${location.pathname}#join=${group.invite}`;
+  openDialog(`Invite people to ${group.name}`, [
+    h('p', {}, 'Send this link to your friends. They sign in with Google and join. Anyone who has the link can join, so share it only with people you want to see your times.'),
+    ['localhost', '127.0.0.1', '[::1]', '[::]'].includes(location.hostname)
+      && h('p', { class: 'notice' }, 'This link points at your own computer, so friends can’t open it. Open your published site and copy the link there.'),
+    h('input', { id: 'invite-link', readonly: true, 'aria-label': 'Invite link', value: link, onfocus: (e) => e.target.select() }),
+  ], 'Copy link', () => { copy(link, 'Invite link copied.'); });
+}
+
+/* ---------- invite links ---------- */
+
+function readInviteLink() {
+  const match = location.hash.match(/^#join=([0-9a-f-]{36})$/i);
+  if (!match) return false;
+  setInvite(match[1]);
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+
+/** Remembered for the tab, so a reload during sign-in does not lose the invite. */
+function setInvite(token) {
+  ui.invite = token;
+  try {
+    if (token) sessionStorage.setItem(INVITE_KEY, token);
+    else sessionStorage.removeItem(INVITE_KEY);
+  } catch { /* private windows may refuse; the invite still works until a reload */ }
+}
+
+async function offerJoin() {
+  const token = ui.invite;
+  if (!token || !session.user) return;
+  setInvite(null);
+  const info = await cloud.peek(token);
+  if (!info) return say('That invite link no longer works. The group may have been deleted.');
+  if (info.status === 'removed') return say('You were removed from this group, so the link will not let you back in.');
+  if (info.status === 'member') return openGroup(`s_${info.id}`);
+  openDialog(`Join ${info.name}?`, [
+    h('p', {}, `${info.admin} runs this group. Everyone in it will see your name and when you’re busy or studying for the next 8 weeks. They never see event names.`),
+    h('label', { class: 'field' }, h('span', {}, 'Name your friends see'), h('input', { name: 'myName', maxlength: '30', value: cloud.displayName() })),
+  ], 'Join group', async (form) => {
+    me().shareName = form.elements.myName.value.trim();
+    state.activeGroupId = `s_${info.id}`;
+    Object.assign(ui, { view: 'group', cell: null });
+    await cloud.run('join_group', { p_invite: token, p_my_name: cloud.displayName() });
+  });
 }
 
 function peopleChoices(ids) {
@@ -576,12 +841,24 @@ function peopleChoices(ids) {
 const checked = (form) => [...form.querySelectorAll('input[name=person]:checked')].map((el) => el.value);
 
 function newGroupDialog() {
+  const kind = (value, text, on) => h('label', { class: 'check' }, h('input', { type: 'radio', name: 'kind', value, checked: on }), text);
   openDialog('New group', [
     h('label', { class: 'field' }, h('span', {}, 'Group name'), h('input', { name: 'groupName', maxlength: '40', autocomplete: 'off' })),
-    peopleChoices(Object.keys(state.people).filter((id) => id !== state.meId)),
-  ], 'Create group', (form) => {
+    session.user && h('fieldset', {}, h('legend', {}, 'Who fills it in?'),
+      kind('shared', 'Shared: friends join with a link', true),
+      kind('private', 'Only on this device: you add people', false)),
+    SHARED && !session.user && h('p', { class: 'hint' }, 'To make a group friends can join with a link, sign in under My calendar first.'),
+    h('div', { class: 'private-only' }, peopleChoices(Object.keys(state.people).filter((id) => id !== state.meId))),
+  ], 'Create group', async (form) => {
     const name = form.elements.groupName.value.trim();
     if (!name) throw new Error('Give the group a name.');
+    if (form.elements.kind?.value === 'shared') {
+      const id = await cloud.run('create_group', { p_name: name, p_my_name: cloud.displayName() });
+      state.activeGroupId = `s_${id}`;
+      Object.assign(ui, { view: 'group', cell: null });
+      ui.message = { text: 'Group created. Use “Invite people” to get its link.' };
+      return;
+    }
     const group = { id: newId('g'), name, memberIds: [state.meId, ...checked(form)] };
     state.groups.push(group);
     Object.assign(state, { activeGroupId: group.id });
@@ -632,7 +909,7 @@ function removeSamples() {
     for (const group of state.groups) group.memberIds = group.memberIds.filter((id) => state.people[id]);
     state.groups = state.groups.filter((g) => !g.sample || g.memberIds.length > 1);
     for (const group of state.groups) delete group.sample;
-    state.activeGroupId = state.groups[0]?.id || null;
+    state.activeGroupId = null;
     Object.assign(ui, { view: 'group', cell: null });
   });
 }
@@ -640,7 +917,7 @@ function removeSamples() {
 function render() {
   const focused = document.activeElement?.id;
   const group = activeGroup();
-  const person = state.people[ui.personId];
+  const person = personOf(ui.personId);
   if (ui.view === 'person' && !person) ui.view = 'group';
   const hasSamples = Object.values(state.people).some((p) => p.sample && p.id !== state.meId);
 
@@ -665,7 +942,11 @@ function render() {
         h('button', { id: 'dismiss', 'aria-label': 'Dismiss', onclick: () => { ui.message = null; render(); } }, '×'))));
 
   if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+  ui.stale = false;
   fadeMessage();
+
+  const slot = document.getElementById('google-signin');
+  if (slot) signInButton(slot, GOOGLE_CLIENT_ID, (error) => say(error.message)).catch((error) => say(error.message));
 }
 
 /** Messages clear themselves so they don't sit on top of the calendar. */
@@ -684,4 +965,22 @@ function fadeMessage() {
   }, 7000);
 }
 
+/* ---------- start ---------- */
+
+readInviteLink();
+if (!ui.invite) {
+  try { ui.invite = sessionStorage.getItem(INVITE_KEY); } catch { /* no storage */ }
+}
+if (ui.invite && SHARED) ui.view = 'me';
+if (ui.invite && !SHARED) {
+  setInvite(null);
+  ui.message = { text: 'This copy of Overlap doesn’t have shared groups turned on yet.', stay: true };
+}
+window.addEventListener('hashchange', () => {
+  if (!SHARED || !readInviteLink()) return;
+  if (session.user) attempt(offerJoin);
+  else { ui.view = 'me'; render(); }
+});
+
 render();
+cloud?.start();

@@ -30,15 +30,20 @@ export function parseEvents(items, studyWords) {
   return { busy: mergeIntervals(busy), study: mergeIntervals(study) };
 }
 
-function loadGoogleScript() {
-  if (window.google?.accounts?.oauth2) return Promise.resolve();
+/** Add a script tag once, when the feature that needs it is first used. */
+export function loadScript(src, ready, failure) {
+  if (ready()) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = 'https://accounts.google.com/gsi/client';
+    script.src = src;
     script.onload = resolve;
-    script.onerror = () => reject(new Error('Could not load Google sign-in. Check your connection.'));
+    script.onerror = () => { script.remove(); reject(new Error(`${failure} Check your connection.`)); };
     document.head.append(script);
   });
+}
+
+export function loadGoogleScript() {
+  return loadScript('https://accounts.google.com/gsi/client', () => window.google?.accounts?.oauth2, 'Could not load Google sign-in.');
 }
 
 function requestToken(clientId, scope) {
